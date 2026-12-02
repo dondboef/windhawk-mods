@@ -653,6 +653,37 @@ HRESULT WINAPI Window_put_Content_Hook(void* pThis, void* content) {
 
 std::atomic<bool> g_putContentHooked;
 
+// Only functions inside Microsoft.UI.Xaml.dll are hooked. Anything else, for
+// example a .NET interop stub, is left alone.
+bool IsInMicrosoftUiXaml(void* address) {
+    HMODULE module = nullptr;
+    if (!GetModuleHandleEx(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(address), &module)) {
+        return false;
+    }
+    return module && module == GetModuleHandle(L"Microsoft.UI.Xaml.dll");
+}
+
+void HookWindowPutContent(void* window) {
+    void* putContent = GetVtableEntry(window, kWindowPutContentSlot);
+    if (!IsInMicrosoftUiXaml(putContent)) {
+        Wh_Log(L"IWindow::put_Content isn't in Microsoft.UI.Xaml.dll, skipping");
+        return;
+    }
+
+    if (!g_putContentHooked.exchange(true)) {
+        if (Wh_SetFunctionHook(
+                putContent, reinterpret_cast<void*>(Window_put_Content_Hook),
+                reinterpret_cast<void**>(&Window_put_Content_Original)) &&
+            Wh_ApplyHookOperations()) {
+            Wh_Log(L"Hooked IWindow::put_Content");
+        } else {
+            Wh_Log(L"Hooking IWindow::put_Content failed");
+        }
+    }
+}
+
 // Called when a WinUI window is created, before its content is set. The first
 // window provides the address of IWindow::put_Content, which is the same for
 // all windows.
@@ -670,17 +701,29 @@ HRESULT WINAPI WindowFactory_CreateInstance_Hook(void* pThis,
     HRESULT hr = WindowFactory_CreateInstance_Original(pThis, baseInterface,
                                                        innerInterface, value);
 
-    if (SUCCEEDED(hr) && value && *value && !g_unloading &&
-        !g_putContentHooked.exchange(true)) {
-        void* putContent = GetVtableEntry(*value, kWindowPutContentSlot);
-        if (Wh_SetFunctionHook(
-                putContent, reinterpret_cast<void*>(Window_put_Content_Hook),
-                reinterpret_cast<void**>(&Window_put_Content_Original)) &&
-            Wh_ApplyHookOperations()) {
-            Wh_Log(L"Hooked IWindow::put_Content");
-        } else {
-            Wh_Log(L"Hooking IWindow::put_Content failed");
+    if (FAILED(hr) || g_unloading || g_putContentHooked) {
+        return hr;
+    }
+
+    try {
+        // When the window is a derived class (as in the Command Palette, which
+        // is written in C#), ask the inner object, which is WinUI's own, for
+        // its IWindow. Its QueryInterface doesn't go through the outer object.
+        void* inner = innerInterface ? *innerInterface : nullptr;
+        if (inner) {
+            winrt::com_ptr<IUnknown> window;
+            HRESULT qi = static_cast<IUnknown*>(inner)->QueryInterface(
+                winrt::guid_of<mux::IWindow>(), window.put_void());
+            if (SUCCEEDED(qi) && window) {
+                HookWindowPutContent(window.get());
+            } else {
+                Wh_Log(L"QueryInterface for IWindow failed: %08X", qi);
+            }
+        } else if (value && *value) {
+            HookWindowPutContent(*value);
         }
+    } catch (...) {
+        Wh_Log(L"Error %08X", winrt::to_hresult());
     }
 
     return hr;
@@ -704,6 +747,11 @@ bool HookMicrosoftUiXaml(HMODULE module) {
 
         void* createInstance = GetVtableEntry(winrt::get_abi(windowFactory),
                                               kWindowFactoryCreateInstanceSlot);
+        if (!IsInMicrosoftUiXaml(createInstance)) {
+            Wh_Log(L"IWindowFactory::CreateInstance isn't in "
+                   L"Microsoft.UI.Xaml.dll");
+            return false;
+        }
         if (!Wh_SetFunctionHook(
                 createInstance,
                 reinterpret_cast<void*>(WindowFactory_CreateInstance_Hook),
@@ -712,6 +760,7 @@ bool HookMicrosoftUiXaml(HMODULE module) {
             Wh_Log(L"Hooking IWindowFactory::CreateInstance failed");
             return false;
         }
+        Wh_Log(L"Hooked IWindowFactory::CreateInstance");
     } catch (...) {
         Wh_Log(L"Error %08X", winrt::to_hresult());
         return false;
